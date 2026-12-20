@@ -532,5 +532,126 @@ def test_mcp_server_and_doctor_cli():
     assert all(c["ok"] for c in data["checks"])
 
 
+def test_duplicate_utterance_detector():
+    from freefall.windows_app.live_controller import _is_duplicate_utterance
+
+    assert _is_duplicate_utterance("Tracing a geometric path", "Tracing a geometric path for you.") is True
+    assert _is_duplicate_utterance("I shall conduct a brief dance", "I shall conduct a brief dance across your display.") is True
+    assert _is_duplicate_utterance("Completed 3 steps; the browser is open.", "Opening Chrome now.") is False
+    assert _is_duplicate_utterance("Done.", "Done.") is False
+
+
+def test_motion_geometry_closed_polygons_and_10s_wander():
+    import math
+    from freefall.windows_app.motion_geometry import generate_shape_plan, interpolate_catmull_rom_polyline
+
+    geom = CaptureGeometry(1, 0, 0, 1920, 1080)
+
+    tri = generate_shape_plan("triangle", geom, duration_s=4.0, radius=240.0)
+    assert tri.mode == "polygon"
+    assert tri.closed is True
+    assert len(tri.vertices) == 4  # V1 -> V2 -> V3 -> V1
+    assert tri.vertices[0] == pytest.approx(tri.vertices[-1])
+    side_lens = [
+        math.hypot(tri.vertices[i + 1][0] - tri.vertices[i][0], tri.vertices[i + 1][1] - tri.vertices[i][1])
+        for i in range(3)
+    ]
+    assert side_lens[0] == pytest.approx(side_lens[1], rel=0.02)
+    assert side_lens[1] == pytest.approx(side_lens[2], rel=0.02)
+    assert tri.samples[-1][2] == pytest.approx(4.0, rel=0.03)
+
+    sq = generate_shape_plan("square", geom, duration_s=4.0)
+    assert len(sq.vertices) == 5 and sq.vertices[0] == pytest.approx(sq.vertices[-1])
+
+    st = generate_shape_plan("star", geom, duration_s=5.0)
+    assert len(st.vertices) == 11 and st.vertices[0] == pytest.approx(st.vertices[-1])
+
+    wander = generate_shape_plan("wander", geom, duration_s=10.0)
+    assert wander.mode == "parametric"
+    assert wander.samples[-1][2] == pytest.approx(10.0, rel=0.02)
+    assert all(50.0 <= x <= 1870.0 and 40.0 <= y <= 1040.0 for x, y, _ in wander.samples)
+
+    custom = interpolate_catmull_rom_polyline([(100.0, 100.0), (400.0, 100.0), (250.0, 350.0)], 3.0, close_path=True)
+    assert custom[-1][0] == pytest.approx(100.0, abs=1.0)
+    assert custom[-1][1] == pytest.approx(100.0, abs=1.0)
+
+
+def test_geometry_and_intel_instant_reflexes():
+    from freefall.windows_app.instant_commands import match_instant_command
+
+    a1 = match_instant_command("Move the mouse around for 10 seconds.")
+    assert a1 is not None and a1.tool == "move_in_shape"
+    assert a1.args["shape"] == "wander" and a1.args["duration_s"] == pytest.approx(10.0)
+
+    a2 = match_instant_command("Move the mouse around in a triangle.")
+    assert a2 is not None and a2.tool == "move_in_shape" and a2.args["shape"] == "triangle"
+
+    a3 = match_instant_command("What's on Hacker News?")
+    assert a3 is not None and a3.tool == "drop_niche_fact" and a3.args["source"] == "hackernews"
+
+    a4 = match_instant_command("drop a fact")
+    assert a4 is not None and a4.tool == "drop_niche_fact"
+
+
+def test_ultron_3d_mesh_and_jaw_articulation():
+    from freefall.windows_app.ultron_avatar_3d import build_ultron_mesh, transform_ultron_vertices
+
+    verts, faces, jaw_mask = build_ultron_mesh()
+    assert len(faces) >= 120
+    assert jaw_mask.any()
+    for idxs, _mat in faces:
+        assert len(idxs) == 3
+        assert all(0 <= i < len(verts) for i in idxs)
+
+    closed = transform_ultron_vertices(verts, jaw_mask, jaw_open=0.0)
+    opened = transform_ultron_vertices(verts, jaw_mask, jaw_open=0.28)
+    jaw_delta = float(np.max(np.abs(opened[jaw_mask] - closed[jaw_mask])))
+    assert jaw_delta > 0.05
+    # Cranium stays locked when jaw hinges
+    assert float(np.max(np.abs(opened[~jaw_mask] - closed[~jaw_mask]))) == pytest.approx(0.0)
+
+
+def test_niche_intel_vault_and_mocked_hn(tmp_path: Path):
+    from freefall.windows_app.niche_intel import CURATED_NICHE_VAULT, NicheIntelEngine
+
+    assert len(CURATED_NICHE_VAULT) >= 50
+    eng = NicheIntelEngine(tmp_path)
+    f1 = eng.next_vault_fact()
+    f2 = eng.next_vault_fact()
+    assert f1.source == "VAULT" and f2.source == "VAULT"
+    assert f1.title != f2.title
+
+    class _MockResp:
+        def __init__(self, code: int, payload):
+            self.status_code = code
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    class _MockClient:
+        async def get(self, url: str):
+            if "topstories" in url or "beststories" in url or "showstories" in url:
+                return _MockResp(200, [42424242])
+            return _MockResp(
+                200,
+                {
+                    "id": 42424242,
+                    "title": "Writing a Lock-Free Ring Buffer in 90 Lines",
+                    "score": 512,
+                    "descendants": 87,
+                    "url": "https://example.org/ringbuf",
+                },
+            )
+
+    hn = asyncio.run(eng.fetch_hacker_news_fact(client=_MockClient()))
+    assert hn is not None
+    assert hn.source == "HN"
+    assert "Lock-Free Ring Buffer" in hn.text
+    assert hn.url == "https://example.org/ringbuf"
+    assert eng.last_fact is not None and eng.last_fact.url == "https://example.org/ringbuf"
+
+
+
 
 

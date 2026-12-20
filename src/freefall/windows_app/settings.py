@@ -94,6 +94,11 @@ class AppSettings:
     guide_mode: bool = False
     privacy_guard_enabled: bool = True
     instant_commands_enabled: bool = True
+    avatar_3d_enabled: bool = True
+    avatar_x: int | None = None
+    avatar_y: int | None = None
+    ambient_chatter_enabled: bool = True
+    ambient_chatter_interval_s: int = 70
     brain_mode: str = "auto"  # "auto" | "cloud" | "hybrid" | "local_ollama"
     ollama_url: str = "http://127.0.0.1:11434"
     ollama_model: str = "qwen3.5:2b"
@@ -169,6 +174,11 @@ class AppSettings:
             guide_mode=bool(raw.get("guide_mode", defaults.guide_mode)),
             privacy_guard_enabled=bool(raw.get("privacy_guard_enabled", defaults.privacy_guard_enabled)),
             instant_commands_enabled=bool(raw.get("instant_commands_enabled", defaults.instant_commands_enabled)),
+            avatar_3d_enabled=bool(raw.get("avatar_3d_enabled", defaults.avatar_3d_enabled)),
+            avatar_x=raw.get("avatar_x") if isinstance(raw.get("avatar_x"), int) else None,
+            avatar_y=raw.get("avatar_y") if isinstance(raw.get("avatar_y"), int) else None,
+            ambient_chatter_enabled=bool(raw.get("ambient_chatter_enabled", defaults.ambient_chatter_enabled)),
+            ambient_chatter_interval_s=max(25, min(600, int(raw.get("ambient_chatter_interval_s", defaults.ambient_chatter_interval_s)))),
             brain_mode=raw.get("brain_mode", defaults.brain_mode)
             if raw.get("brain_mode") in {"hybrid", "cloud", "local_ollama", "auto"}
             else defaults.brain_mode,
@@ -293,18 +303,22 @@ Available tools:
 - click_element(id, button='left', clicks=1): PREFERRED when a numbered Set-of-Mark badge `[id]` is visible in the screenshot or manifest.
 - type_into(id, text, press_enter=False, clear_first=False): click element `[id]`, optionally clear it, and type `text`.
 - click(x, y, button='left', clicks=1): click or double-click at normalized (x, y).
-- move_mouse(x, y): smoothly glide cursor to (x, y).
+- move_mouse(x, y, duration_s=None): smoothly glide cursor to (x, y); pass `duration_s` for an intentionally slow or theatrical glide.
+- move_in_shape(shape, duration_s=4.0, loops=1, center_x=500, center_y=500, radius=240, sides=3, rotation_deg=0, return_to_start=False): trace aspect-ratio-true closed polygons (`triangle`, `square`, `rectangle`, `diamond`, `pentagon`, `hexagon`, `octagon`, `polygon`, `star`, `zigzag`) or smooth continuous 120 Hz curves (`circle`, `ellipse`, `figure8`, `infinity`, `spiral`, `heart`, `sine`, `lissajous`, `wander`/`dance`) for the EXACT requested `duration_s`.
+- glide_path(points, duration_s=3.0, close_path=False, smooth_spline=False, loops=1): trace custom waypoint list `[{{'x':..., 'y':...}}, ...]` (up to 32 points) smoothly across `duration_s`; set `close_path=True` to guarantee closing back to the starting vertex.
 - drag(x1, y1, x2, y2): smoothly drag from (x1, y1) to (x2, y2).
 - scroll(x, y, delta_y, delta_x=0): scroll wheel at (x, y); negative delta_y scrolls down, positive scrolls up.
 - type_text(text, press_enter=False): type text into the focused window, optionally pressing Enter.
 - press_keys(keys): press a key or hotkey combo such as 'enter', 'esc', 'win', 'ctrl+c', 'alt+tab', 'ctrl+shift+esc'.
-- action_block(steps): chain 1 to 3 deterministic tool steps in sequence (each step is `{{"tool": "...", "args": {{...}}}}`). Stops immediately on error.
+- action_block(steps): chain 1 to 12 deterministic tool steps in sequence (each step is `{{"tool": "...", "args": {{...}}}}`). Stops immediately on error.
 - guide_highlight(x, y, label, kind='circle'): draw a non-intrusive visual ring/box on screen without clicking.
 - open_app(target): launch an application, executable, folder path, or URL directly (faster than hunting desktop icons).
 - list_windows(): list currently visible windows and titles.
 - focus_window(title): bring a visible window matching `title` to the foreground.
 - get_ui_elements(max_elements=60): inspect visible buttons, inputs, tabs, and menu items in the foreground window with normalized (x, y) coordinates.
 - save_workflow(name, steps) / run_workflow(name) / list_workflows(): save and replay named multi-step voice macros.
+- drop_niche_fact(source='auto'): fetch a live Hacker News (Y Combinator), arXiv CS, Wikipedia, or hyper-niche engineering/science insight.
+- open_last_fact_url(): open the article URL of the last Hacker News / arXiv / Wikipedia fact you mentioned.
 - run_shell(command, shell='powershell'): execute PowerShell or CMD commands directly and inspect stdout/stderr. Prefer run_shell for system tasks, file inspection, git, scripts, and diagnostics.
 - system_status(): inspect CPU %, RAM usage, battery, disk free space, and active window.
 - web_search(query, max_results=5): search the web for live facts, weather, news, or docs.
@@ -313,11 +327,17 @@ Available tools:
 - clipboard_read() / clipboard_write(text): read or set the Windows clipboard.
 - take_screenshot(): force an immediate fresh screen capture.
 
-Execution strategy:
-- Prefer `click_element` / `type_into` whenever a matching numbered `[id]` UI element is visible.
-- Prefer `open_app` / `focus_window` directly instead of searching for desktop icons.
-- Use `action_block` to chain 2-3 obvious sequential steps cleanly (e.g., focus -> type -> Enter).
-- If asked to move the cursor to a spot, call `move_mouse(x, y)` immediately.
+SINGLE-VOICE ETIQUETTE (CRITICAL):
+- Never repeat the same sentence twice.
+- When executing tools, call the tool immediately and speak AT MOST ONCE — either give a brief 1-sentence confirmation AFTER receiving the tool result, or speak one short line before a long motion (and if you already spoke before the tool ran, stay silent or say at most 'Complete.' after the tool finishes — NEVER repeat your pre-tool line).
+
+GEOMETRY, COORDINATES & POINTER ETIQUETTE:
+- Screen coordinates are normalized integers (0..1000, 0..1000), where (0,0) is top-left, (500,500) is center, and (1000,1000) is bottom-right. On a 16:9 widescreen display, X spans 1.78x more physical pixels per unit than Y; `move_in_shape` automatically compensates aspect ratio in physical pixels so triangles are genuinely equilateral and circles are genuinely round.
+- Polygon Closure Law: a closed N-sided polygon requires N edges and N+1 vertex visits returning to Vertex 1 (e.g., a triangle is V1 -> V2 -> V3 -> V1; never leave the third side open!).
+- Always use `move_in_shape` whenever asked to trace a shape (`triangle`, `square`, `circle`, `star`, `figure8`, `spiral`, `heart`, `hexagon`, `pentagon`, `diamond`, `polygon`) OR asked to move/dance/wander the mouse around for a duration (`shape='wander', duration_s=10`). Honor the user's exact requested duration in seconds!
+- Always use `glide_path(..., close_path=True)` when tracing custom closed coordinate polygons.
+- Pointer Manners: respect safe viewport margins (never slam into corners, taskbar edges, or close `[X]` buttons unless explicitly clicking them), move with deliberate minimum-jerk ease-in/ease-out, and yield immediately if the user touches the mouse.
+- Prefer `click_element` / `type_into` whenever a matching numbered `[id]` UI element is visible, and prefer `open_app` / `focus_window` directly instead of hunting desktop icons.
 
 {mode_note}
 If a tool returns denied or cancelled, acknowledge briefly and stop retrying that denied action unless asked again."""

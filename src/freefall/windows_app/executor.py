@@ -33,6 +33,12 @@ from .assistant_tools import (
     get_system_status,
     web_search,
 )
+from .motion_geometry import (
+    generate_shape_plan,
+    interpolate_catmull_rom_polyline,
+    smootherstep,
+)
+from .niche_intel import NicheIntelEngine
 from .perception import (
     UIElement,
     annotate_som_image,
@@ -48,12 +54,6 @@ ConfirmCallback = Callable[[str, str, str], Awaitable[bool]]
 VisualActionCallback = Callable[[float, float, str], None]
 CursorTrailCallback = Callable[[float, float], None]
 GuideActionCallback = Callable[[float, float, str, str], None]
-
-
-def smootherstep(t: float) -> float:
-    """Quintic minimum-jerk easing: zero velocity & zero acceleration at endpoints."""
-    x = max(0.0, min(1.0, float(t)))
-    return x * x * x * (x * (6.0 * x - 15.0) + 10.0)
 
 
 class _HighResTimer:
@@ -422,6 +422,7 @@ class WindowsExecutor:
         reminders: ReminderManager | None = None,
         workflows: WorkflowStore | None = None,
         audit: AuditLog | None = None,
+        niche_intel: NicheIntelEngine | None = None,
         monitor_index: int = 1,
         kill_switch: KillSwitchMonitor | None = None,
     ) -> None:
@@ -436,6 +437,7 @@ class WindowsExecutor:
         self.reminders = reminders
         self.workflows = workflows or WorkflowStore()
         self.audit = audit or AuditLog()
+        self.niche_intel = niche_intel or NicheIntelEngine()
         self.privacy = PrivacyGuard(enabled=permissions.settings.privacy_guard_enabled)
         self.monitor_index = monitor_index
         self.kill_switch = kill_switch
@@ -474,14 +476,18 @@ class WindowsExecutor:
         ty: float,
         *,
         pacing: str | None = None,
+        duration_override_s: float | None = None,
     ) -> list[tuple[float, float, float]]:
         """Return `(x, y, rel_time_s)` samples at 120 Hz using quintic minimum-jerk easing."""
         dist = ((tx - sx) ** 2 + (ty - sy) ** 2) ** 0.5
-        if dist < 6.0 or not self.permissions.settings.smooth_mouse:
+        if dist < 4.0 or (not self.permissions.settings.smooth_mouse and duration_override_s is None):
             return [(tx, ty, 0.0)]
-        mode = pacing or getattr(self.permissions.settings, "cursor_pacing", "standard")
-        scale = {"calm": 1.45, "fast": 0.55}.get(mode, 1.0)
-        duration_ms = max(150.0, min(340.0, 145.0 + 0.28 * dist)) * scale
+        if duration_override_s is not None:
+            duration_ms = max(80.0, min(30_000.0, float(duration_override_s) * 1000.0))
+        else:
+            mode = pacing or getattr(self.permissions.settings, "cursor_pacing", "standard")
+            scale = {"calm": 1.45, "fast": 0.55}.get(mode, 1.0)
+            duration_ms = max(150.0, min(340.0, 145.0 + 0.28 * dist)) * scale
         steps = max(12, int(round(duration_ms * 120.0 / 1000.0)))
         samples: list[tuple[float, float, float]] = []
         for i in range(1, steps + 1):
@@ -491,11 +497,15 @@ class WindowsExecutor:
         samples[-1] = (tx, ty, duration_ms / 1000.0)
         return samples
 
-    def _glide_cursor(self, tx: float, ty: float, *, hold_button: str | None = None) -> None:
-        """Execute a smooth 120 Hz deadline-anchored glide on the OS cursor with 1 ms timer precision."""
+    def _stream_samples(
+        self,
+        samples: list[tuple[float, float, float]],
+        *,
+        hold_button: str | None = None,
+    ) -> None:
+        if not samples:
+            return
         backend = self._os_backend()
-        sx, sy = _get_cursor_pos()
-        samples = self.compute_glide_path(sx, sy, tx, ty)
         ev_kind = "mouse_drag" if hold_button else "mouse_move"
         if self.kill_switch is not None:
             self.kill_switch.agent_acting = True
@@ -506,10 +516,9 @@ class WindowsExecutor:
                 for idx, (nx, ny, rel_s) in enumerate(samples):
                     if self.stopped:
                         raise RuntimeError("stopped by user")
-                    if idx < len(samples) - 1:
-                        wait_s = (t0 + rel_s) - time.perf_counter()
-                        if wait_s > 0.0004:
-                            time.sleep(wait_s)
+                    wait_s = (t0 + rel_s) - time.perf_counter()
+                    if wait_s > 0.0004:
+                        time.sleep(wait_s)
                     backend.post(OSEvent(ev_kind, nx, ny))
                     now = time.perf_counter()
                     if (now - last_trail) >= 0.015 or idx == len(samples) - 1:
@@ -518,6 +527,19 @@ class WindowsExecutor:
         finally:
             if self.kill_switch is not None:
                 self.kill_switch.agent_acting = False
+
+    def _glide_cursor(
+        self,
+        tx: float,
+        ty: float,
+        *,
+        hold_button: str | None = None,
+        duration_override_s: float | None = None,
+    ) -> None:
+        """Execute a smooth 120 Hz deadline-anchored glide on the OS cursor with 1 ms timer precision."""
+        sx, sy = _get_cursor_pos()
+        samples = self.compute_glide_path(sx, sy, tx, ty, duration_override_s=duration_override_s)
+        self._stream_samples(samples, hold_button=hold_button)
 
     def _os_backend(self) -> WindowsBackend:
         if self._backend is None:
@@ -656,15 +678,133 @@ class WindowsExecutor:
         await asyncio.to_thread(_do_click)
         return {"ok": True, "status": f"clicked {btn} x{count} at ({int(px)}, {int(py)})"}
 
-    async def move_mouse(self, x: float, y: float) -> dict[str, Any]:
+    async def move_mouse(self, x: float, y: float, duration_s: float | None = None) -> dict[str, Any]:
         detail = f"move cursor to ({int(x)}, {int(y)})"
         ok, msg = await self._gate(ActionCategory.MOUSE, "Move Mouse", detail)
         if not ok:
             return {"ok": False, "dry_run": self.permissions.settings.dry_run, "status": msg}
         px, py = norm_to_screen(x, y, self.current_geometry())
         self._emit_visual(px, py, "MOVE")
-        await asyncio.to_thread(self._glide_cursor, px, py)
+        await asyncio.to_thread(self._glide_cursor, px, py, duration_override_s=duration_s)
         return {"ok": True, "status": f"glided to ({int(px)}, {int(py)})"}
+
+    async def move_in_shape(
+        self,
+        shape: str = "wander",
+        duration_s: float = 4.0,
+        loops: int = 1,
+        center_x: float = 500.0,
+        center_y: float = 500.0,
+        radius: float = 240.0,
+        sides: int = 3,
+        rotation_deg: float = 0.0,
+        return_to_start: bool = False,
+    ) -> dict[str, Any]:
+        dur = max(0.5, min(120.0, float(duration_s)))
+        rep = max(1, min(30, int(loops)))
+        detail = f"move_in_shape {shape} for {dur:.1f}s (loops={rep})"
+        ok, msg = await self._gate(ActionCategory.MOUSE, "Geometric Cursor Motion", detail)
+        if not ok:
+            return {"ok": False, "dry_run": self.permissions.settings.dry_run, "status": msg}
+
+        geom = self.current_geometry()
+        plan = generate_shape_plan(
+            shape,
+            geom,
+            center_x=center_x,
+            center_y=center_y,
+            radius=radius,
+            duration_s=dur,
+            loops=rep,
+            sides=sides,
+            rotation_deg=rotation_deg,
+        )
+        if not plan.samples:
+            return {"ok": False, "status": f"empty trajectory for shape {shape!r}"}
+
+        t_start = time.perf_counter()
+
+        def _execute() -> None:
+            start_pt = _get_cursor_pos()
+            first_x, first_y = plan.vertices[0] if plan.vertices else (plan.samples[0][0], plan.samples[0][1])
+            self._emit_visual(first_x, first_y, plan.shape.upper())
+            self._glide_cursor(first_x, first_y, duration_override_s=0.24)
+            self._stream_samples(plan.samples)
+            if return_to_start and not self.stopped:
+                self._glide_cursor(start_pt[0], start_pt[1], duration_override_s=0.25)
+
+        await asyncio.to_thread(_execute)
+        elapsed_s = round(time.perf_counter() - t_start, 2)
+        return {
+            "ok": True,
+            "shape": plan.shape,
+            "mode": plan.mode,
+            "closed": plan.closed,
+            "vertices": len(plan.vertices),
+            "samples": len(plan.samples),
+            "elapsed_s": elapsed_s,
+            "status": f"traced {plan.shape} ({'closed' if plan.closed else 'open'}) for {elapsed_s}s",
+        }
+
+    async def glide_path(
+        self,
+        points: list[dict[str, Any]],
+        duration_s: float = 3.0,
+        close_path: bool = False,
+        smooth_spline: bool = False,
+        loops: int = 1,
+    ) -> dict[str, Any]:
+        if not isinstance(points, list) or len(points) < 2:
+            return {"ok": False, "status": "glide_path requires at least 2 points"}
+        detail = f"glide_path {len(points)} pts ({duration_s:.1f}s, close={close_path})"
+        ok, msg = await self._gate(ActionCategory.MOUSE, "Custom Cursor Path", detail)
+        if not ok:
+            return {"ok": False, "dry_run": self.permissions.settings.dry_run, "status": msg}
+
+        geom = self.current_geometry()
+        pts_px = [norm_to_screen(float(p["x"]), float(p["y"]), geom) for p in points[:32] if isinstance(p, dict) and "x" in p and "y" in p]
+        if len(pts_px) < 2:
+            return {"ok": False, "status": "glide_path needs valid {x, y} objects"}
+        samples = interpolate_catmull_rom_polyline(
+            pts_px,
+            duration_s=duration_s,
+            close_path=close_path,
+            smooth_spline=smooth_spline,
+            loops=loops,
+        )
+        t_start = time.perf_counter()
+
+        def _execute() -> None:
+            self._emit_visual(pts_px[0][0], pts_px[0][1], "PATH")
+            self._glide_cursor(pts_px[0][0], pts_px[0][1], duration_override_s=0.22)
+            self._stream_samples(samples)
+
+        await asyncio.to_thread(_execute)
+        elapsed_s = round(time.perf_counter() - t_start, 2)
+        return {
+            "ok": True,
+            "points": len(pts_px),
+            "closed": bool(close_path),
+            "elapsed_s": elapsed_s,
+            "status": f"glided {len(pts_px)}-point path ({'closed' if close_path else 'open'}) in {elapsed_s}s",
+        }
+
+    async def drop_niche_fact_tool(self, source: str = "auto") -> dict[str, Any]:
+        fact = await self.niche_intel.next_fact(source=source)
+        return {
+            "ok": True,
+            "source": fact.source,
+            "title": fact.title,
+            "text": fact.text,
+            "url": fact.url,
+            "status": f"[{fact.source}] {fact.title}",
+        }
+
+    async def open_last_fact_url_tool(self) -> dict[str, Any]:
+        last = self.niche_intel.last_fact
+        if last is None or not last.url:
+            return {"ok": False, "status": "no recent web fact URL to open"}
+        return await self.open_app(last.url)
 
     async def drag(self, x1: float, y1: float, x2: float, y2: float) -> dict[str, Any]:
         detail = f"drag ({int(x1)}, {int(y1)}) -> ({int(x2)}, {int(y2)})"
@@ -903,9 +1043,9 @@ class WindowsExecutor:
 
     async def action_block(self, steps: list[dict[str, Any]]) -> dict[str, Any]:
         if not isinstance(steps, list) or not steps:
-            return {"ok": False, "status": "action_block requires 1..3 steps"}
+            return {"ok": False, "status": "action_block requires 1..12 steps"}
         results: list[dict[str, Any]] = []
-        for idx, step in enumerate(steps[:3], start=1):
+        for idx, step in enumerate(steps[:12], start=1):
             if self.stopped:
                 return {"ok": False, "status": "stopped by user", "results": results}
             if not isinstance(step, dict) or not step.get("tool"):
@@ -988,7 +1128,32 @@ class WindowsExecutor:
                 int(args.get("clicks", 1)),
             )
         if name == "move_mouse":
-            return await self.move_mouse(float(args["x"]), float(args["y"]))
+            dur = float(args["duration_s"]) if args.get("duration_s") is not None else None
+            return await self.move_mouse(float(args["x"]), float(args["y"]), duration_s=dur)
+        if name == "move_in_shape":
+            return await self.move_in_shape(
+                shape=str(args.get("shape", "wander")),
+                duration_s=float(args.get("duration_s", 4.0)),
+                loops=int(args.get("loops", 1)),
+                center_x=float(args.get("center_x", 500.0)),
+                center_y=float(args.get("center_y", 500.0)),
+                radius=float(args.get("radius", 240.0)),
+                sides=int(args.get("sides", 3)),
+                rotation_deg=float(args.get("rotation_deg", 0.0)),
+                return_to_start=bool(args.get("return_to_start", False)),
+            )
+        if name == "glide_path":
+            return await self.glide_path(
+                points=list(args.get("points") or []),
+                duration_s=float(args.get("duration_s", 3.0)),
+                close_path=bool(args.get("close_path", False)),
+                smooth_spline=bool(args.get("smooth_spline", False)),
+                loops=int(args.get("loops", 1)),
+            )
+        if name == "drop_niche_fact":
+            return await self.drop_niche_fact_tool(str(args.get("source", "auto")))
+        if name == "open_last_fact_url":
+            return await self.open_last_fact_url_tool()
         if name == "drag":
             return await self.drag(float(args["x1"]), float(args["y1"]), float(args["x2"]), float(args["y2"]))
         if name == "scroll":

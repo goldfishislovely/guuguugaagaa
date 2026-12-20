@@ -37,6 +37,14 @@ _CLICK_NUM_RE = re.compile(
 )
 _OPEN_RE = re.compile(r"^(?:open|launch|start)\s+(.+)$")
 _RUN_WF_RE = re.compile(r"^(?:run|execute|start)\s+(?:workflow|macro)\s+(.+)$")
+_WANDER_RE = re.compile(
+    r"^(?:move|dance|wave|wander|glide)\s+(?:the\s+)?(?:mouse|cursor|pointer)\s+(?:around|randomly|freely)(?:\s+for\s+(\d+(?:\.\d+)?)\s*(?:s|sec|secs|seconds?))?$"
+)
+_SHAPE_RE = re.compile(
+    r"^(?:move|trace|draw|glide)\s+(?:the\s+)?(?:mouse|cursor|pointer)\s+(?:around\s+)?(?:in\s+)?(?:an?\s+)?"
+    r"(triangle|square|rectangle|diamond|pentagon|hexagon|octagon|star|circle|ellipse|oval|figure\s*8|figure\s+eight|infinity|spiral|heart|sine|wave|lissajous|zigzag)"
+    r"(?:\s+shape)?(?:\s+for\s+(\d+(?:\.\d+)?)\s*(?:s|sec|secs|seconds?))?$"
+)
 
 
 @dataclass(frozen=True)
@@ -73,6 +81,38 @@ def match_instant_command(text: str) -> InstantAction | None:
         return InstantAction("mode", "_set_mode", {"permission_mode": "turbo", "dry_run": False}, "Turbo engaged.")
     if s in {"smart mode", "switch to smart"}:
         return InstantAction("mode", "_set_mode", {"permission_mode": "smart", "dry_run": False}, "Smart mode active.")
+
+    # Niche / Hacker News fact reflexes
+    if s in {"drop a fact", "tell me a fact", "random fact", "niche fact", "give me a fact"}:
+        return InstantAction("intel", "drop_niche_fact", {"source": "auto"}, "Fetching an insight.")
+    if s in {"hacker news", "whats on hacker news", "what's on hacker news", "check hacker news"}:
+        return InstantAction("intel", "drop_niche_fact", {"source": "hackernews"}, "Scanning Hacker News.")
+    if s in {"open that article", "open that story", "open hacker news story", "open last fact"}:
+        return InstantAction("intel", "open_last_fact_url", {}, "Opening that link.")
+
+    # Geometry & timed cursor motion reflexes
+    m_wander = _WANDER_RE.match(s)
+    if m_wander:
+        dur = float(m_wander.group(1)) if m_wander.group(1) else 8.0
+        dur = max(1.0, min(120.0, dur))
+        return InstantAction(
+            "geometry",
+            "move_in_shape",
+            {"shape": "wander", "duration_s": dur},
+            f"Gliding across your display for {dur:g} seconds.",
+        )
+
+    m_shape = _SHAPE_RE.match(s)
+    if m_shape:
+        raw_shape = m_shape.group(1).replace(" ", "_")
+        dur = float(m_shape.group(2)) if m_shape.group(2) else 4.5
+        dur = max(1.0, min(120.0, dur))
+        return InstantAction(
+            "geometry",
+            "move_in_shape",
+            {"shape": raw_shape, "duration_s": dur},
+            f"Tracing a clean {raw_shape.replace('_', ' ')}.",
+        )
 
     # Numbered Set-of-Mark clicking: "click 4", "double click 2", "right click 7"
     m_click = _CLICK_NUM_RE.match(s)

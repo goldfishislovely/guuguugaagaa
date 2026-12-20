@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from collections.abc import Callable
 
 import numpy as np
@@ -91,6 +92,7 @@ class AudioEngine:
         self.mic_active = False
         self.input_rms = 0.0
         self.output_rms = 0.0
+        self.last_output_at = 0.0
 
         self._out_lock = threading.Lock()
         self._out_buf = bytearray()
@@ -190,6 +192,7 @@ class AudioEngine:
             return
         with self._out_lock:
             self._out_buf.extend(processed)
+            self.last_output_at = time.monotonic()
 
     def flush_output(self) -> None:
         with self._out_lock:
@@ -200,6 +203,9 @@ class AudioEngine:
     def is_playing(self) -> bool:
         with self._out_lock:
             return len(self._out_buf) > 0
+
+    def in_playback_window(self, tail_s: float = 0.30) -> bool:
+        return self.is_playing() or (time.monotonic() - self.last_output_at) < float(tail_s)
 
     def _in_callback(self, indata, frames, time_info, status) -> None:
         raw = bytes(indata)
@@ -234,5 +240,6 @@ class AudioEngine:
             return
 
         outdata[:] = chunk
+        self.last_output_at = time.monotonic()
         arr = np.frombuffer(chunk, dtype=np.int16)
         self.output_rms = self.output_rms * 0.35 + _rms_norm(arr) * 0.65

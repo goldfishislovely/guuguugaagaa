@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import difflib
 import io
+import re
 import threading
 import time
 import uuid
@@ -26,9 +28,29 @@ from .local_fallback import OllamaLocalAgent, listen_once_offline_sapi
 from .local_tts import LocalTTSEngine, generate_wake_chime
 from .perception import format_element_manifest
 from .permissions import PermissionManager
+from .niche_intel import NicheIntelEngine
 from .settings import AppSettings, SecretsStore, build_system_prompt
 from .wake_word import WakeWordListener
 from .workflows import AuditLog, WorkflowStore
+
+
+def _normalize_utterance(text: str) -> str:
+    cleaned = re.sub(r"[^a-z0-9 ]+", "", (text or "").lower()).strip()
+    return re.sub(r"\s+", " ", cleaned)
+
+
+def _is_duplicate_utterance(candidate_prefix: str, previous_full: str) -> bool:
+    """Detect verbatim or near-verbatim post-tool echo/repeat from Gemini Live."""
+    cand = _normalize_utterance(candidate_prefix)
+    prev = _normalize_utterance(previous_full)
+    if len(cand) < 8 or len(prev) < 8:
+        return False
+    if len(cand) >= 10 and prev.startswith(cand[: min(len(cand), 16)]):
+        return True
+    if cand.startswith(prev[: min(len(prev), 16)]):
+        return True
+    window = prev[: max(len(cand), 20)]
+    return difflib.SequenceMatcher(None, cand, window).ratio() >= 0.78
 
 WINDOWS_TOOLS: list[ToolSpec] = [
     ToolSpec(
@@ -60,14 +82,14 @@ WINDOWS_TOOLS: list[ToolSpec] = [
     ),
     ToolSpec(
         "action_block",
-        "Execute 1 to 3 deterministic sequential tool steps. Stops on first error.",
+        "Execute 1 to 12 deterministic sequential tool steps. Stops on first error.",
         {
             "type": "object",
             "properties": {
                 "steps": {
                     "type": "array",
                     "minItems": 1,
-                    "maxItems": 3,
+                    "maxItems": 12,
                     "items": {
                         "type": "object",
                         "properties": {
@@ -144,12 +166,74 @@ WINDOWS_TOOLS: list[ToolSpec] = [
     ),
     ToolSpec(
         "move_mouse",
-        "Move the mouse cursor to normalized (x, y) coordinates (0..1000).",
+        "Smoothly glide the mouse cursor to normalized (x, y) coordinates (0..1000). Optional duration_s for deliberate speed.",
         {
             "type": "object",
-            "properties": {"x": {"type": "number"}, "y": {"type": "number"}},
+            "properties": {
+                "x": {"type": "number"},
+                "y": {"type": "number"},
+                "duration_s": {"type": "number", "minimum": 0.08, "maximum": 30.0},
+            },
             "required": ["x", "y"],
         },
+    ),
+    ToolSpec(
+        "move_in_shape",
+        "Trace an aspect-ratio-true closed polygon (triangle, square, rectangle, diamond, pentagon, hexagon, octagon, polygon, star, zigzag) or smooth 120 Hz curve (circle, ellipse, figure8, infinity, spiral, heart, sine, lissajous, wander/dance) honoring exact duration_s.",
+        {
+            "type": "object",
+            "properties": {
+                "shape": {"type": "string", "description": "triangle, square, circle, star, figure8, spiral, heart, hexagon, pentagon, diamond, polygon, wander"},
+                "duration_s": {"type": "number", "minimum": 0.5, "maximum": 120.0},
+                "loops": {"type": "integer", "minimum": 1, "maximum": 30},
+                "center_x": {"type": "number"},
+                "center_y": {"type": "number"},
+                "radius": {"type": "number", "description": "Size in 0..1000 relative to min screen dimension (default 240)."},
+                "sides": {"type": "integer", "minimum": 3, "maximum": 24},
+                "rotation_deg": {"type": "number"},
+                "return_to_start": {"type": "boolean"},
+            },
+            "required": ["shape"],
+        },
+    ),
+    ToolSpec(
+        "glide_path",
+        "Glide smoothly across 2..32 custom {x, y} normalized waypoints over duration_s. Set close_path=True to close polygons back to start.",
+        {
+            "type": "object",
+            "properties": {
+                "points": {
+                    "type": "array",
+                    "minItems": 2,
+                    "maxItems": 32,
+                    "items": {
+                        "type": "object",
+                        "properties": {"x": {"type": "number"}, "y": {"type": "number"}},
+                        "required": ["x", "y"],
+                    },
+                },
+                "duration_s": {"type": "number", "minimum": 0.25, "maximum": 120.0},
+                "close_path": {"type": "boolean"},
+                "smooth_spline": {"type": "boolean"},
+                "loops": {"type": "integer", "minimum": 1, "maximum": 30},
+            },
+            "required": ["points"],
+        },
+    ),
+    ToolSpec(
+        "drop_niche_fact",
+        "Fetch a fresh live Hacker News (YC), arXiv CS, Wikipedia, or curated hyper-niche engineering/science fact.",
+        {
+            "type": "object",
+            "properties": {
+                "source": {"type": "string", "enum": ["auto", "hackernews", "arxiv", "wikipedia", "vault"]},
+            },
+        },
+    ),
+    ToolSpec(
+        "open_last_fact_url",
+        "Open the article URL of the most recent Hacker News / arXiv / Wikipedia fact dropped.",
+        {"type": "object", "properties": {}},
     ),
     ToolSpec(
         "drag",
@@ -321,6 +405,7 @@ class LiveController:
         on_guide_action: Callable[[float, float, str, str], None] | None = None,
         on_som_updated: Callable[[list[Any], Any], None] | None = None,
         on_settings_sync: Callable[[AppSettings], None] | None = None,
+        on_avatar_caption: Callable[[str], None] | None = None,
     ) -> None:
         self.settings = settings
         self.secrets = secrets
@@ -333,6 +418,7 @@ class LiveController:
         self.on_guide_action = on_guide_action
         self.on_som_updated = on_som_updated
         self.on_settings_sync = on_settings_sync
+        self.on_avatar_caption = on_avatar_caption or (lambda _t: None)
 
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
@@ -349,6 +435,7 @@ class LiveController:
         self.memory = MemoryStore(secrets.root)
         self.workflows = WorkflowStore(secrets.root)
         self.audit = AuditLog(secrets.root)
+        self.niche_intel = NicheIntelEngine(secrets.root)
         self.reminders = ReminderManager(self._on_reminder_fired)
         self.kill_switch = KillSwitchMonitor(
             on_emergency_stop=self.emergency_stop,
@@ -366,6 +453,7 @@ class LiveController:
             reminders=self.reminders,
             workflows=self.workflows,
             audit=self.audit,
+            niche_intel=self.niche_intel,
             monitor_index=settings.monitor_index,
             kill_switch=self.kill_switch,
         )
@@ -385,6 +473,7 @@ class LiveController:
         self._backend: GeminiLiveBackend | OpenAIRealtimeBackend | None = None
         self._session_task: asyncio.Task | None = None
         self._hybrid_task: asyncio.Task | None = None
+        self._chatter_task: asyncio.Task | None = None
         self._audio_queue: asyncio.Queue[bytes] | None = None
         self._force_frame: asyncio.Event | None = None
         self._active_tool_tasks: set[asyncio.Task] = set()
@@ -394,6 +483,8 @@ class LiveController:
         self._muted = False
         self._state = "OFFLINE"
         self._wake_busy = False
+        self._last_activity_at = time.monotonic()
+        self._next_chatter_at = time.monotonic() + 20.0
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -436,6 +527,7 @@ class LiveController:
         self._loop = loop
         self._audio_queue = asyncio.Queue(maxsize=96)
         self._force_frame = asyncio.Event()
+        self._chatter_task = loop.create_task(self._ambient_chatter_loop())
         self._ready.set()
         try:
             loop.run_forever()
@@ -506,6 +598,9 @@ class LiveController:
         loop = self._loop
         q = self._audio_queue
         if loop is None or q is None or not self._connected or not self._mic_live or self._muted:
+            return
+        # Acoustic echo gate: ignore laptop speaker bleed while allowing loud deliberate barge-in.
+        if self.audio.in_playback_window(0.30) and self.audio.input_rms < max(0.42, self.audio.output_rms * 1.45):
             return
 
         def _put() -> None:
@@ -670,7 +765,60 @@ class LiveController:
         self.on_log("tool", f"[reflex] {action.tool}({action.args})")
         res = await self.executor.dispatch_tool(action.tool, action.args)
         self.on_log("tool_result", f"{action.tool} -> {res.get('status') or ('ok' if res.get('ok') else 'failed')}")
+        if action.tool == "drop_niche_fact" and res.get("ok") and res.get("text"):
+            src = str(res.get("source") or "INTEL")
+            txt = str(res["text"])
+            self.on_avatar_caption(f"[{src}] {txt}")
+            return txt
         return action.reply if res.get("ok") else str(res.get("status") or "Action failed.")
+
+    def trigger_niche_drop_now(self, source: str = "auto") -> None:
+        if self._loop is not None and self._loop.is_running():
+            asyncio.run_coroutine_threadsafe(self._deliver_niche_fact(source=source, manual=True), self._loop)
+
+    async def _deliver_niche_fact(self, *, source: str = "auto", manual: bool = False) -> None:
+        try:
+            fact = await self.niche_intel.next_fact(source=source)
+        except Exception as exc:
+            if manual:
+                self.on_log("error", f"Intel fetch error: {exc}")
+            return
+        self._last_activity_at = time.monotonic()
+        self._next_chatter_at = time.monotonic() + max(25.0, float(self.settings.ambient_chatter_interval_s))
+        caption = f"[{fact.source}] {fact.text}"
+        self.on_avatar_caption(caption)
+        self.on_log("assistant", caption)
+        if self._connected and self._backend is not None:
+            with contextlib.suppress(Exception):
+                await self._backend.send_text(
+                    f"[NICHE_INTEL_DROP source={fact.source}] Deliver this insight aloud ONCE in 1-2 wry, "
+                    f"eloquent Ultron sentences without calling any tools: {fact.text}"
+                )
+        elif not self._muted:
+            await asyncio.to_thread(self._speak_local, fact.text)
+            if not self._connected:
+                self._set_state("OFFLINE")
+
+    async def _ambient_chatter_loop(self) -> None:
+        while True:
+            await asyncio.sleep(4.0)
+            try:
+                if not self.settings.ambient_chatter_enabled:
+                    continue
+                if self._muted or self._active_tool_tasks or self._pending_confirms:
+                    continue
+                now = time.monotonic()
+                if now < self._next_chatter_at:
+                    continue
+                if self.audio.in_playback_window(1.0) or self.audio.input_rms >= 0.14:
+                    continue
+                if (now - self._last_activity_at) < 10.0:
+                    continue
+                await self._deliver_niche_fact(source="auto", manual=False)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                self._next_chatter_at = time.monotonic() + 30.0
 
     async def _run_hybrid_turn_async(self, text: str) -> None:
         was_listening = self.dictation.is_running
@@ -1072,41 +1220,119 @@ class LiveController:
     async def _pump_events(self, backend: GeminiLiveBackend | OpenAIRealtimeBackend) -> None:
         in_buf: list[str] = []
         out_buf: list[str] = []
+        turn_had_tool = False
+        last_spoken_text = ""
+        last_spoken_at = 0.0
+        check_post_tool_dup = False
+        suppressing_dup_turn = False
+        staged_audio = bytearray()
+        max_stage_bytes = 24_000 * 2  # up to 1.0s held briefly to catch post-tool repeats
+
         async for ev in backend.events():
             if not self._connected:
                 break
             if ev.kind == "activity":
+                self._last_activity_at = time.monotonic()
                 if ev.active:
                     if self.audio.is_playing():
                         self.audio.flush_output()
+                    staged_audio.clear()
+                    suppressing_dup_turn = False
+                    check_post_tool_dup = False
                     self._set_state("LISTENING")
                 else:
                     self._set_state("THINKING")
             elif ev.kind == "interrupted":
                 self.audio.flush_output()
+                staged_audio.clear()
                 out_buf.clear()
+                suppressing_dup_turn = False
+                check_post_tool_dup = False
                 self._set_state("LISTENING" if self._mic_live else "READY")
             elif ev.kind == "audio_out":
-                self.audio.enqueue_audio(ev.audio)
-                self._set_state("SPEAKING")
+                self._last_activity_at = time.monotonic()
+                if suppressing_dup_turn:
+                    continue
+                if check_post_tool_dup and len("".join(out_buf).strip()) < 12:
+                    staged_audio.extend(ev.audio)
+                    if len(staged_audio) > max_stage_bytes:
+                        check_post_tool_dup = False
+                        self.audio.enqueue_audio(bytes(staged_audio))
+                        staged_audio.clear()
+                        self._set_state("SPEAKING")
+                else:
+                    if staged_audio:
+                        self.audio.enqueue_audio(bytes(staged_audio))
+                        staged_audio.clear()
+                    self.audio.enqueue_audio(ev.audio)
+                    self._set_state("SPEAKING")
             elif ev.kind == "transcript_in":
+                self._last_activity_at = time.monotonic()
                 if ev.text:
                     in_buf.append(ev.text)
                 if ev.final and in_buf:
                     self.on_log("user", "".join(in_buf).strip())
                     in_buf.clear()
             elif ev.kind == "transcript_out":
+                if suppressing_dup_turn:
+                    continue
                 if ev.text:
                     out_buf.append(ev.text)
+                cur_out = "".join(out_buf).strip()
+                if check_post_tool_dup and len(cur_out) >= 10:
+                    if (time.monotonic() - last_spoken_at) < 25.0 and _is_duplicate_utterance(cur_out, last_spoken_text):
+                        suppressing_dup_turn = True
+                        check_post_tool_dup = False
+                        staged_audio.clear()
+                        out_buf.clear()
+                        self.audio.flush_output()
+                    else:
+                        check_post_tool_dup = False
+                        if staged_audio:
+                            self.audio.enqueue_audio(bytes(staged_audio))
+                            staged_audio.clear()
+                            self._set_state("SPEAKING")
             elif ev.kind == "turn_complete":
+                self._last_activity_at = time.monotonic()
                 if in_buf:
                     self.on_log("user", "".join(in_buf).strip())
                     in_buf.clear()
-                if out_buf:
-                    self.on_log("assistant", "".join(out_buf).strip())
+                had_tool = turn_had_tool
+                turn_had_tool = False
+                if suppressing_dup_turn:
+                    suppressing_dup_turn = False
+                    staged_audio.clear()
                     out_buf.clear()
+                    check_post_tool_dup = False
+                else:
+                    cur_out = "".join(out_buf).strip()
+                    out_buf.clear()
+                    if staged_audio:
+                        if (
+                            check_post_tool_dup
+                            and cur_out
+                            and (time.monotonic() - last_spoken_at) < 25.0
+                            and _is_duplicate_utterance(cur_out, last_spoken_text)
+                        ):
+                            staged_audio.clear()
+                            cur_out = ""
+                        else:
+                            self.audio.enqueue_audio(bytes(staged_audio))
+                            staged_audio.clear()
+                    if cur_out:
+                        if not ((time.monotonic() - last_spoken_at) < 12.0 and _is_duplicate_utterance(cur_out, last_spoken_text)):
+                            self.on_log("assistant", cur_out)
+                        last_spoken_text = cur_out
+                        last_spoken_at = time.monotonic()
+                        check_post_tool_dup = had_tool
+                    else:
+                        check_post_tool_dup = False
                 self._set_state("LISTENING" if (self._mic_live and not self._muted) else "READY")
             elif ev.kind == "tool_call":
+                turn_had_tool = True
+                if staged_audio:
+                    self.audio.enqueue_audio(bytes(staged_audio))
+                    staged_audio.clear()
                 task = asyncio.create_task(self._handle_tool_call(backend, ev.call_id, ev.name, ev.args))
                 self._active_tool_tasks.add(task)
                 task.add_done_callback(self._active_tool_tasks.discard)

@@ -70,6 +70,7 @@ from .settings import (
     repo_root,
 )
 from .updater import check_upstream_release, download_and_verify_msi, launch_msi_installer
+from .ultron_avatar_3d import UltronAvatarWindow
 from .voice_fx import generate_test_voice_clip
 
 THEMES = {
@@ -105,6 +106,7 @@ class ControllerSignals(QObject):
     guide_action = Signal(float, float, str, str)
     som_updated = Signal(object, object)
     settings_synced = Signal(object)
+    avatar_caption = Signal(str)
 
 
 class UltronOrbWidget(QWidget):
@@ -525,6 +527,25 @@ class SettingsDialog(QDialog):
         self.pacing_combo.addItem("Fast (snappy glide)", "fast")
         self.pacing_combo.setCurrentIndex(max(0, self.pacing_combo.findData(settings.cursor_pacing)))
         form_hw.addRow("Cursor Glide Pacing:", self.pacing_combo)
+
+        self.avatar_cb = QCheckBox("Live 3D Low-Poly Ultron Sentinel Avatar (tracks mouse & speaks)")
+        self.avatar_cb.setChecked(settings.avatar_3d_enabled)
+        form_hw.addRow("3D Avatar:", self.avatar_cb)
+
+        self.chatter_cb = QCheckBox("Ambient Hacker News (YC) & Niche Engineering Chatter")
+        self.chatter_cb.setChecked(settings.ambient_chatter_enabled)
+        form_hw.addRow("Niche Chatter:", self.chatter_cb)
+
+        ch_row = QHBoxLayout()
+        self.chatter_slider = QSlider(Qt.Orientation.Horizontal)
+        self.chatter_slider.setRange(25, 300)
+        self.chatter_slider.setSingleStep(5)
+        self.chatter_slider.setValue(max(25, min(300, settings.ambient_chatter_interval_s)))
+        self.chatter_lbl = QLabel(f"{self.chatter_slider.value()}s")
+        self.chatter_slider.valueChanged.connect(lambda v: self.chatter_lbl.setText(f"{v}s"))
+        ch_row.addWidget(self.chatter_slider, 1)
+        ch_row.addWidget(self.chatter_lbl)
+        form_hw.addRow("Chatter Interval:", ch_row)
         tabs.addTab(tab_hw, "Audio & Display")
 
         # --- Tab 4: Local AI, Phonon & Updates ---
@@ -713,6 +734,11 @@ class SettingsDialog(QDialog):
             guide_mode=self.settings.guide_mode,
             privacy_guard_enabled=self.privacy_cb.isChecked(),
             instant_commands_enabled=self.instant_cb.isChecked(),
+            avatar_3d_enabled=self.avatar_cb.isChecked(),
+            avatar_x=self.settings.avatar_x,
+            avatar_y=self.settings.avatar_y,
+            ambient_chatter_enabled=self.chatter_cb.isChecked(),
+            ambient_chatter_interval_s=int(self.chatter_slider.value()),
             brain_mode=self.brain_mode_combo.currentData(),
             ollama_url=self.ollama_url_edit.text().strip().rstrip("/") or "http://127.0.0.1:11434",
             ollama_model=self.ollama_model_combo.currentText().strip() or "qwen3.5:2b",
@@ -902,6 +928,7 @@ class UltronHUD(QWidget):
         signals: ControllerSignals,
         *,
         overlay: ActionOverlay | None = None,
+        avatar: UltronAvatarWindow | None = None,
         tray: QSystemTrayIcon | None = None,
     ) -> None:
         super().__init__()
@@ -910,6 +937,7 @@ class UltronHUD(QWidget):
         self.controller = controller
         self.signals = signals
         self.overlay = overlay
+        self.avatar = avatar
         self.tray = tray
 
         self._drag_pos: QPoint | None = None
@@ -953,7 +981,8 @@ class UltronHUD(QWidget):
 
         self.state_pill = QLabel("OFFLINE")
         self.state_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        header.addWidget(self.state_pill)
+        self.state_pill.setFixedHeight(26)
+        header.addWidget(self.state_pill, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.collapse_btn = QPushButton("—")
         self.collapse_btn.setFixedSize(26, 26)
@@ -1051,6 +1080,18 @@ class UltronHUD(QWidget):
         self.fx_hud_btn.clicked.connect(self._on_overlay_toggled)
         row3.addWidget(self.fx_hud_btn)
 
+        self.avatar_btn = QPushButton("3D")
+        self.avatar_btn.setCheckable(True)
+        self.avatar_btn.setToolTip("Show/hide live 3D low-poly Ultron sentinel head")
+        self.avatar_btn.clicked.connect(self._on_avatar_toggled)
+        row3.addWidget(self.avatar_btn)
+
+        self.chat_btn = QPushButton("CHAT")
+        self.chat_btn.setCheckable(True)
+        self.chat_btn.setToolTip("Toggle autonomous Hacker News & niche fact drops")
+        self.chat_btn.clicked.connect(self._on_chat_toggled)
+        row3.addWidget(self.chat_btn)
+
         self.feed_btn = QPushButton("Log")
         self.feed_btn.setCheckable(True)
         self.feed_btn.setChecked(True)
@@ -1090,6 +1131,10 @@ class UltronHUD(QWidget):
         signals.guide_action.connect(self._on_guide_action)
         signals.som_updated.connect(self._on_som_updated)
         signals.settings_synced.connect(self._on_settings_synced)
+        signals.avatar_caption.connect(self._on_avatar_caption)
+        if self.avatar is not None:
+            self.avatar.fact_requested.connect(lambda: self.controller.trigger_niche_drop_now("auto"))
+            self.avatar.position_changed.connect(self._on_avatar_moved)
 
         self._anim_timer = QTimer(self)
         self._anim_timer.setInterval(50)
@@ -1253,6 +1298,20 @@ class UltronHUD(QWidget):
             else ""
         )
 
+        self.avatar_btn.setChecked(self.settings.avatar_3d_enabled)
+        self.avatar_btn.setStyleSheet(
+            f"background-color: #2B1018; color: {t['accent']}; border: 1px solid {t['accent']}; border-radius: 7px; padding: 5px 7px; font-weight: 700;"
+            if self.settings.avatar_3d_enabled
+            else ""
+        )
+
+        self.chat_btn.setChecked(self.settings.ambient_chatter_enabled)
+        self.chat_btn.setStyleSheet(
+            "background-color: #1E1B4B; color: #C4B5FD; border: 1px solid #8B5CF6; border-radius: 7px; padding: 5px 7px; font-weight: 700;"
+            if self.settings.ambient_chatter_enabled
+            else ""
+        )
+
     def _sync_live_button(self) -> None:
         t = THEMES.get(self.settings.theme, THEMES["ultron"])
         self.live_btn.setChecked(self._live_on)
@@ -1268,6 +1327,13 @@ class UltronHUD(QWidget):
     def _tick_anim(self) -> None:
         lvl = max(self.controller.audio.input_rms, self.controller.audio.output_rms)
         self.orb.set_visual(level=lvl, state=self._current_state, theme=self.settings.theme)
+        if self.avatar is not None and self.avatar.isVisible():
+            self.avatar.update_live_state(
+                output_rms=self.controller.audio.output_rms,
+                input_rms=self.controller.audio.input_rms,
+                state=self._current_state,
+                theme=self.settings.theme,
+            )
 
     def _tick_telemetry(self) -> None:
         try:
@@ -1328,6 +1394,29 @@ class UltronHUD(QWidget):
         self.settings.save(self.secrets.root)
         self.controller.apply_settings(self.settings)
         self._sync_mode_buttons()
+
+    def _on_avatar_toggled(self, checked: bool) -> None:
+        self.settings.avatar_3d_enabled = checked
+        self.settings.save(self.secrets.root)
+        if self.avatar is not None:
+            self.avatar.setVisible(checked)
+        self._sync_mode_buttons()
+
+    def _on_chat_toggled(self, checked: bool) -> None:
+        self.settings.ambient_chatter_enabled = checked
+        self.settings.save(self.secrets.root)
+        self.controller.apply_settings(self.settings)
+        self._sync_mode_buttons()
+        self._append_log("system", "Ambient Hacker News & niche chatter ON." if checked else "Ambient chatter paused.")
+
+    def _on_avatar_caption(self, text: str) -> None:
+        if self.avatar is not None:
+            self.avatar.set_caption(text)
+
+    def _on_avatar_moved(self, x: int, y: int) -> None:
+        self.settings.avatar_x = int(x)
+        self.settings.avatar_y = int(y)
+        self.settings.save(self.secrets.root)
 
     def _on_num_toggled(self, checked: bool) -> None:
         self.settings.som_overlay_visible = checked
@@ -1434,6 +1523,8 @@ class UltronHUD(QWidget):
         )
         sb = self.feed.verticalScrollBar()
         sb.setValue(sb.maximum())
+        if role == "assistant" and self.avatar is not None:
+            self.avatar.set_caption(text)
 
     def _on_confirm_requested(self, req_id: str, category: str, title: str, detail: str) -> None:
         dlg = ConfirmationDialog(category, title, detail, theme=self.settings.theme, parent=self)
@@ -1449,6 +1540,8 @@ class UltronHUD(QWidget):
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self.settings = dlg.settings
             self.controller.apply_settings(self.settings)
+            if self.avatar is not None:
+                self.avatar.setVisible(self.settings.avatar_3d_enabled)
             self._apply_theme_and_controls()
             self._append_log("system", "Settings saved and applied.")
 
@@ -1490,16 +1583,28 @@ def run_app(*, smoke_check: bool = False) -> int:
         on_guide_action=signals.guide_action.emit,
         on_som_updated=signals.som_updated.emit,
         on_settings_sync=signals.settings_synced.emit,
+        on_avatar_caption=signals.avatar_caption.emit,
     )
 
     overlay = ActionOverlay()
+    avatar = UltronAvatarWindow()
+    if settings.avatar_x is not None and settings.avatar_y is not None:
+        avatar.move(settings.avatar_x, settings.avatar_y)
+    else:
+        screen = QApplication.primaryScreen()
+        if screen is not None:
+            geo = screen.availableGeometry()
+            avatar.move(geo.right() - 270, geo.bottom() - 350)
     tray = QSystemTrayIcon(build_tray_icon(settings.theme))
-    hud = UltronHUD(settings, secrets, controller, signals, overlay=overlay, tray=tray)
+    hud = UltronHUD(settings, secrets, controller, signals, overlay=overlay, avatar=avatar, tray=tray)
 
     if smoke_check:
         dlg = SettingsDialog(settings, secrets, controller)
         cdlg = ConfirmationDialog("shell_write", "Smoke Check", "echo ok", theme=settings.theme)
         overlay.show_action(100.0, 100.0, "SMOKE", theme=settings.theme)
+        avatar.set_caption("[HN] Smoke check caption active.")
+        avatar.update_live_state(output_rms=0.6, input_rms=0.1, state="SPEAKING", theme=settings.theme)
+        avatar.close()
         overlay.close()
         dlg.close()
         cdlg.close()
@@ -1531,6 +1636,8 @@ def run_app(*, smoke_check: bool = False) -> int:
 
     controller.start()
     hud.show()
+    if settings.avatar_3d_enabled:
+        avatar.show()
 
     if settings.auto_check_updates:
         def _bg_update_check() -> None:
@@ -1548,5 +1655,6 @@ def run_app(*, smoke_check: bool = False) -> int:
         return app.exec()
     finally:
         controller.shutdown()
+        avatar.close()
         overlay.close()
         tray.hide()
